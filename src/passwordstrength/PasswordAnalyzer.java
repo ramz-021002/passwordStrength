@@ -34,19 +34,36 @@ public final class PasswordAnalyzer {
     private static final String[] LABELS = {"Very weak", "Weak", "Fair", "Strong", "Very strong"};
 
     private final Matchers matchers;
+    private final boolean usesLeakList;
     private final Map<String, Double> unitCache = new HashMap<>();
 
+    /** Built-in lists, plus the bundled RockYou top-100k list when it is on the classpath. */
     public PasswordAnalyzer() {
-        this(Dictionaries.builtIn());
+        this(Dictionaries.builtIn(true));
     }
 
-    /** Use built-in lists plus an extra ranked password list (one per line, most common first). */
+    /** @param includeLeakList false to skip the bundled RockYou list (faster start, weaker coverage) */
+    public PasswordAnalyzer(boolean includeLeakList) {
+        this(Dictionaries.builtIn(includeLeakList));
+    }
+
+    /** Built-in lists plus an extra ranked password list (one per line, most common first). */
     public PasswordAnalyzer(Path extraPasswordList) throws IOException {
-        this(Dictionaries.load(extraPasswordList));
+        this(Dictionaries.load(extraPasswordList, true));
+    }
+
+    public PasswordAnalyzer(Path extraPasswordList, boolean includeLeakList) throws IOException {
+        this(Dictionaries.load(extraPasswordList, includeLeakList));
     }
 
     private PasswordAnalyzer(Dictionaries dictionaries) {
         this.matchers = new Matchers(dictionaries, this::unitGuesses);
+        this.usesLeakList = dictionaries.hasLeakList;
+    }
+
+    /** True when the bundled RockYou list was found and loaded. */
+    public boolean usesLeakList() {
+        return usesLeakList;
     }
 
     public Result analyze(String password) {

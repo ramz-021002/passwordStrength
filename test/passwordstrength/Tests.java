@@ -67,6 +67,54 @@ public final class Tests {
         check("strong password gets no warning", () -> A.analyze("vK9#mQ2$xL7!pR4z").warning().isEmpty());
         check("crack times present", () -> A.analyze("password").crackTimes().size() == 4);
 
+        // --- bundled RockYou list
+        check("leak list bundled by build.sh", A::usesLeakList);
+        atMost("sunflower99", 1); // only in RockYou, not in the built-in list
+        check("leak list can be skipped", () -> !new PasswordAnalyzer(false).usesLeakList());
+
+        // --- generator
+        Generator gen = new Generator();
+        check("generated passwords are strong and mixed", () -> {
+            for (int k = 0; k < 50; k++) {
+                String p = gen.password(16).value();
+                if (p.length() != 16 || !p.matches(".*[a-z].*") || !p.matches(".*[A-Z].*")
+                        || !p.matches(".*[0-9].*") || p.matches("[A-Za-z0-9]*")) return false;
+                if (A.analyze(p).score() < 4) return false;
+            }
+            return true;
+        });
+        check("generated passwords differ", () -> !gen.password(20).value().equals(gen.password(20).value()));
+        check("password entropy exact", () -> Math.abs(gen.password(20).entropyBits() - 20 * Math.log(90) / Math.log(2)) < 1e-9);
+        check("passphrase shape", () -> {
+            Generator.Generated g = gen.passphrase(6, "-");
+            return g.value().split("-").length == 6 && g.value().matches("[a-z-]+");
+        });
+        check("default passphrase reaches 60 bits", () -> {
+            int n = gen.wordsFor(60);
+            return gen.passphrase(n, " ").entropyBits() >= 60;
+        });
+        check("passphrases score strong", () -> {
+            for (int k = 0; k < 20; k++) {
+                if (A.analyze(gen.passphrase(gen.wordsFor(60), "-").value()).score() < 3) return false;
+            }
+            return true;
+        });
+        check("generator rejects weak settings", () -> {
+            try {
+                gen.password(4);
+                return false;
+            } catch (IllegalArgumentException e) {
+                return true;
+            }
+        });
+
+        // --- JSON output
+        check("json escaping", () -> Json.str("a\"b\\c\nd").equals("\"a\\\"b\\\\c\\nd\""));
+        check("json result", () -> {
+            String j = Json.result(A.analyze("password"), 3L);
+            return j.startsWith("{\"score\":0,") && j.contains("\"breachCount\":3") && j.endsWith("}");
+        });
+
         // --- helpers
         check("sha1 vector", () -> BreachChecker.sha1Hex("password").equals("5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8"));
         check("humanize", () -> PasswordAnalyzer.humanize(0.2).equals("instantly")

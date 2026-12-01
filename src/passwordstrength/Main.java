@@ -4,32 +4,49 @@ import java.io.BufferedReader;
 import java.io.Console;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
 
 /** Command line front end. */
 public final class Main {
-    /** Picked up automatically when present in the current directory. */
-    private static final Path DEFAULT_WORDLIST = Path.of("wordlists", "rockyou-top-100k.txt");
-
     private static final String USAGE = """
-            Usage: passwordstrength [options] [password]
+            Usage:
+              passwordstrength [check options] [password]     analyse a password
+              passwordstrength generate [generate options]    create a strong password or passphrase
 
-              --breach           also check Have I Been Pwned (sends only a 5-char hash prefix)
-              --wordlist FILE    extra ranked list of common passwords (one per line, most common first)
-                                 (wordlists/rockyou-top-100k.txt is loaded automatically if present)
-              --no-default-wordlist  ignore wordlists/rockyou-top-100k.txt
-              -h, --help         show this help
+            Check options:
+              --breach               also check Have I Been Pwned (sends only a 5-char hash prefix)
+              --json                 machine-readable output
+              --wordlist FILE        extra ranked list of common passwords (one per line, most common first)
+              --no-leak-list         skip the bundled RockYou top-100k list
+
+            Generate options:
+              --passphrase           words instead of random characters
+              --length N             characters for a password (default 20)
+              --words N              words for a passphrase (default: enough for 60+ bits)
+              --separator S          passphrase separator (default "-")
+              --count N              how many to generate (default 1)
 
             With no password argument you are prompted (input hidden). Passing the password as an
             argument is convenient for testing but leaves it in your shell history. You can also pipe it:
               printf '%s' "$PW" | passwordstrength
+
+            Exit code for checks: 0 = strong (score >= 3), 1 = weak, 2 = usage error.
             """;
 
     public static void main(String[] args) throws Exception {
-        boolean breach = false, noDefaultList = false;
+        if (args.length > 0 && args[0].equals("generate")) {
+            generate(args);
+            return;
+        }
+        check(args);
+    }
+
+    // ---------------------------------------------------------------- check
+
+    private static void check(String[] args) throws Exception {
+        boolean breach = false, json = false, leakList = true;
         Path wordlist = null;
         String password = null;
 
@@ -40,11 +57,9 @@ public final class Main {
                     return;
                 }
                 case "--breach" -> breach = true;
-                case "--no-default-wordlist" -> noDefaultList = true;
-                case "--wordlist" -> {
-                    if (++i >= args.length) fail("--wordlist needs a file");
-                    wordlist = Path.of(args[i]);
-                }
+                case "--json" -> json = true;
+                case "--no-leak-list" -> leakList = false;
+                case "--wordlist" -> wordlist = Path.of(value(args, ++i, "--wordlist"));
                 default -> {
                     if (args[i].startsWith("--")) fail("Unknown option " + args[i]);
                     password = args[i];
@@ -53,28 +68,101 @@ public final class Main {
         }
         if (password == null) password = readPassword();
 
-        if (wordlist == null && !noDefaultList && Files.isRegularFile(DEFAULT_WORDLIST)) {
-            wordlist = DEFAULT_WORDLIST;
+        PasswordAnalyzer analyzer = wordlist == null
+                ? new PasswordAnalyzer(leakList)
+                : new PasswordAnalyzer(wordlist, leakList);
+        if (!json && !analyzer.usesLeakList() && wordlist == null) {
+            System.err.println("(note: RockYou list not loaded; coverage is limited. See README.)");
         }
-        PasswordAnalyzer analyzer = wordlist == null ? new PasswordAnalyzer() : new PasswordAnalyzer(wordlist);
-        System.err.println(wordlist == null
-                ? "(using small built-in dictionary; see --wordlist)"
-                : "(dictionary: built-in + " + wordlist + ")");
         Result r = analyzer.analyze(password);
-        print(r);
 
+        Long breachCount = null;
+        String breachError = null;
         if (breach && !password.isEmpty()) {
             try {
-                long n = BreachChecker.timesPwned(password);
-                System.out.println();
-                System.out.println(n > 0
-                        ? "BREACHED: seen " + String.format(Locale.ROOT, "%,d", n) + " times in known data breaches. Do not use it."
-                        : "Not found in known data breaches.");
+                breachCount = BreachChecker.timesPwned(password);
             } catch (IOException e) {
-                System.err.println("Breach check failed: " + e.getMessage());
+                breachError = e.getMessage();
             }
         }
-        System.exit(r.score() >= 3 ? 0 : 1); // lets scripts / CI gate on strength
+
+        if (json) {
+            System.out.println(Json.result(r, breachCount));
+        } else {
+            print(r);
+            if (breachCount != null) {
+                System.out.println();
+                System.out.println(breachCount > 0
+                        ? "BREACHED: seen " + String.format(Locale.ROOT, "%,d", breachCount) + " times in known data breaches. Do not use it."
+                        : "Not found in known data breaches.");
+            }
+        }
+        if (breachError != null) System.err.println("Breach check failed: " + breachError);
+
+        boolean strong = r.score() >= 3 && (breachCount == null || breachCount == 0);
+        System.exit(strong ? 0 : 1); // lets scripts / CI gate on strength
+    }
+
+    // ---------------------------------------------------------------- generate
+
+    private static void generate(String[] args) {
+        boolean phrase = false;
+        int length = 20, count = 1;
+        Integer words = null;
+        String separator = "-";
+
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "-h", "--help" -> {
+                    System.out.print(USAGE);
+                    return;
+                }
+                case "--passphrase" -> phrase = true;
+                case "--length" -> length = intValue(args, ++i, "--length");
+                case "--words" -> {
+                    words = intValue(args, ++i, "--words");
+                    phrase = true;
+                }
+                case "--separator" -> separator = value(args, ++i, "--separator");
+                case "--count" -> count = intValue(args, ++i, "--count");
+                default -> fail("Unknown option " + args[i]);
+            }
+        }
+
+        Generator gen = new Generator();
+        PasswordAnalyzer analyzer = new PasswordAnalyzer();
+        int wordCount = words != null ? words : gen.wordsFor(60);
+        try {
+            for (int n = 0; n < count; n++) {
+                Generator.Generated g;
+                Result r;
+                do { // a random draw can, very rarely, land on something guessable: draw again
+                    g = phrase ? gen.passphrase(wordCount, separator) : gen.password(length);
+                    r = analyzer.analyze(g.value());
+                } while (r.score() < 3 && (phrase ? wordCount >= 5 : length >= 12));
+                System.out.println(g.value()); // secrets on stdout only, so `| pbcopy` works
+                System.err.printf("  %.0f bits of entropy, score %d/4 %s%s%n", g.entropyBits(), r.score(), r.label(),
+                        phrase ? " (" + wordCount + " words from a " + gen.vocabularySize() + "-word list)" : "");
+            }
+        } catch (IllegalArgumentException e) {
+            fail(e.getMessage());
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static String value(String[] args, int i, String flag) {
+        if (i >= args.length) fail(flag + " needs a value");
+        return args[i];
+    }
+
+    private static int intValue(String[] args, int i, String flag) {
+        try {
+            return Integer.parseInt(value(args, i, flag));
+        } catch (NumberFormatException e) {
+            fail(flag + " needs a number");
+            return 0;
+        }
     }
 
     private static String readPassword() throws IOException {

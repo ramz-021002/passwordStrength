@@ -33,14 +33,46 @@ k-anonymity: only the first 5 characters of its SHA-1 hash leave your machine.
 Requires Java 17+. No dependencies.
 
 ```bash
-./build.sh test                 # compile and run the tests
-./build.sh run                  # prompts for a password (input hidden)
-./build.sh run --breach         # also check known breaches
-printf '%s' "$PW" | java -cp out passwordstrength.Main
+./build.sh jar                              # build passwordstrength.jar (works from any directory)
+java -jar passwordstrength.jar              # prompts for a password (input hidden)
+java -jar passwordstrength.jar --breach     # also check known breaches
+java -jar passwordstrength.jar --json       # machine-readable output
+printf '%s' "$PW" | java -jar passwordstrength.jar
 ```
 
-The exit code is `0` for score >= 3 and `1` otherwise, so it can gate a script or CI step.
-Passing the password as an argument works, but it ends up in your shell history.
+Exit codes: `0` strong (score >= 3 and not breached), `1` weak, `2` usage error, so it can gate a
+script or CI step. Passing the password as an argument works, but it ends up in your shell history.
+
+During development: `./build.sh test` runs the tests and `./build.sh run [args]` runs the CLI.
+
+### Generate a strong password
+
+Checking is half the job; the other half is replacing a weak password with a strong one.
+
+```bash
+java -jar passwordstrength.jar generate                     # 20 random characters, ~130 bits
+java -jar passwordstrength.jar generate --length 32
+java -jar passwordstrength.jar generate --passphrase        # e.g. orange-figure-quickly-island-wheels-verb-cloud
+java -jar passwordstrength.jar generate --words 8 --separator " " --count 5
+java -jar passwordstrength.jar generate | pbcopy            # macOS: straight to the clipboard
+```
+
+Generation uses `SecureRandom`. The reported entropy is exact for the method (not an estimate), and
+every result is double-checked by the analyzer. Random passwords always include lower, upper, digit
+and symbol so they pass site rules. The secret goes to stdout and the details to stderr, so piping
+copies only the password.
+
+Passphrases draw from the built-in ~600-word list (about 9.2 bits per word), so 60 bits takes 7 words.
+A larger list such as the EFF long wordlist (7,776 words, 12.9 bits per word) would need only 5.
+
+### JSON output
+
+```json
+{"score":0,"label":"Very weak","length":9,"guessesLog10":4.12,"entropyBits":13.67,
+ "crackTimes":{"online, throttled (100/hour)":"5 days", ...},
+ "patterns":[{"pattern":"password","start":0,"end":7,"token":"P@ssw0rd","guessesLog10":1.2,"rank":2,"leet":true}, ...],
+ "warning":"This is one of the most commonly used passwords.","suggestions":[...]}
+```
 
 ### As a library
 
@@ -52,22 +84,25 @@ r.warning();      // "Common words are easy to guess, even with small tweaks."
 r.suggestions();  // ["Add more unrelated words: ...", ...]
 r.crackTimes();   // scenario -> "3 hours", "centuries", ...
 
+Generator gen = new Generator();
+gen.password(20).value();                      // random characters
+gen.passphrase(gen.wordsFor(60), "-").value(); // random words, >= 60 bits
+
 long seen = BreachChecker.timesPwned("Summer2024!"); // optional, needs network
 ```
 
-## Make it better: bring a real wordlist
+## Wordlists
 
-The built-in lists (`src/passwordstrength/common-*.txt`) are a few hundred entries, enough to
-demonstrate the method but not to catch most real passwords. Pass a ranked list (one entry per line,
-most common first, for example the top 100k of RockYou) for far better coverage:
+The built-in lists (`src/passwordstrength/common-*.txt`) are a few hundred entries. On top of those,
+`wordlists/rockyou-top-100k.txt` (the 100k most common entries of the public RockYou leak, about
+800 KB) is bundled into the build and loaded automatically, including inside the jar. Source: SecLists
+`Passwords/Leaked-Databases/rockyou.txt.tar.gz`. Use `--no-leak-list` to skip it.
+
+To add your own ranked list (one entry per line, most common first):
 
 ```bash
-./build.sh run --wordlist ~/lists/top-100k.txt
+java -jar passwordstrength.jar --wordlist ~/lists/top-1m.txt
 ```
-
-`wordlists/rockyou-top-100k.txt` (the 100k most common entries of the public RockYou leak, about 800 KB)
-is committed and loaded automatically when you run the CLI from the repo root; use
-`--no-default-wordlist` to skip it. Source: SecLists `Passwords/Leaked-Databases/rockyou.txt.tar.gz`.
 
 ## Limitations
 
@@ -80,7 +115,9 @@ is committed and loaded automatically when you run the CLI from the repo root; u
 ## Layout
 
 ```
-src/passwordstrength/   analyzer, matchers, CLI, breach checker, word lists
+src/passwordstrength/   analyzer, matchers, generator, CLI, JSON, breach checker, word lists
 test/passwordstrength/  dependency-free tests
+wordlists/              bundled RockYou top-100k list
+.github/workflows/      CI: tests, jar build, smoke test
 legacy/                 the original AES/DES/RSA demo code, kept for reference
 ```
